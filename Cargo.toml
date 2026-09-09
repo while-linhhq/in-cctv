@@ -6,6 +6,11 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.104"
 clap = { version = "4.6.6", features = ["derive"] }
+glib = "0.20"
+gstreamer = "0.23"
+gstreamer-app = "0.23"
+gstreamer-rtsp-server = "0.23"
+gstreamer-video = "0.23"
 memmap2 = "0.9.11"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_with = "3.23.0"

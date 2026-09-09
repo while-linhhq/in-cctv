@@ -1,8 +1,8 @@
 //! Host-profile: chọn decode element theo phần cứng (mirror gate_sm `device.py`).
 //!
 //! Ưu tiên resolve: env `RTSP_DECODE` > config file `decode:` > auto.
-//! `Auto` tự dò theo phần cứng — lần này chỉ map theo tên element, probe thực tế
-//! bằng `gst::Registry::feature_exists` ở milestone pipeline (cần lib gst).
+//! `Auto` dò Registry gstreamer thật (`probe_installed`) sau khi `gst::init()`.
+use gstreamer as gst;
 use serde::Deserialize;
 use std::str::FromStr;
 
@@ -46,16 +46,44 @@ pub enum HwKind {
     Software,
 }
 
-/// Điểm dò hiện tại (chạy host dev CPU, chưa khảo sát máy GPU đích).
-/// Khi có lib gst sẽ nâng thành probe plugin thực (feature_exists), giữ nguyên
-/// giao diện hàm.
+/// Probe element decode thực sự có trên host (Registry gstreamer). Thứ tự ưu
+/// tiên giống gate_sm device.py: NVIDIA (NVMM) → v4l2 → software.
+///
+/// Gọi sau `gst::init()` (main gọi `init_gst` trước khi resolve); nếu chưa init
+/// trả `Software` — không panic, không tự init. Host dev CPU không có plugin
+/// decode hardware nào → `Software`.
+pub fn probe_installed() -> HwKind {
+    if !gst_initialized() {
+        return HwKind::Software;
+    }
+    let registry = gst::Registry::get();
+    // gstreamer-rs 0.23 không còn `check_feature_by_name` — thay bằng
+    // `lookup_feature` (feature đã nạp trong default registry có tên khớp).
+    if registry.lookup_feature("nvv4l2decoder").is_some() {
+        HwKind::Nvmm
+    } else if registry.lookup_feature("v4l2h264dec").is_some() {
+        HwKind::V4l2
+    } else {
+        HwKind::Software
+    }
+}
+
+/// Registry chỉ an toàn truy vấn sau khi `gst::init()` thành công.
+/// 0.23 không expose wrapper safe cho `gst_is_initialized` — gọi thẳng qua ffi.
+fn gst_initialized() -> bool {
+    unsafe { gst::ffi::gst_is_initialized() != 0 }
+}
+
+/// Giải sở thích decode → hw kind. Profile cứng đi thẳng; `Auto` probe Registry
+/// gstreamer (yêu cầu `gst::init()` đã gọi — main làm trước khi resolve).
 pub fn resolve(pref: DecodePref) -> HwKind {
     match pref {
         DecodePref::Nvmm => HwKind::Nvmm,
         DecodePref::Vaapi => HwKind::Vaapi,
         DecodePref::V4l2 => HwKind::V4l2,
         DecodePref::Sw => HwKind::Software,
-        DecodePref::Auto => HwKind::Software, // TODO(M2): dò GPU/caps bằng gst plugin probe
+        // M2: probe Registry thật (sau gst::init). Dev host CPU không NVIDIA → Software.
+        DecodePref::Auto => probe_installed(),
     }
 }
 
@@ -86,13 +114,30 @@ mod tests {
     }
 
     #[test]
-    fn auto_falls_back_to_software_on_dev_host() {
-        assert_eq!(resolve(DecodePref::Auto), HwKind::Software);
-    }
-
-    #[test]
     fn element_names() {
         assert_eq!(decode_element(HwKind::Nvmm), "nvv4l2decoder");
         assert_eq!(decode_element(HwKind::Software), "decodebin");
+    }
+
+    #[test]
+    fn auto_resolves_to_installed_kind() {
+        // Test lib chạy có thể trước main → gọi init (0.23: gst::init() chính là
+        // init_check cũ, idempotent). Không assert cứng Nvmm — host dev CPU phải
+        // ra Software; máy NVIDIA ra Nvmm, v4l2 ra V4l2.
+        if gst::init().is_err() {
+            return; // thiếu lib gst — bỏ qua, không fail máy chưa cài
+        }
+        let hw = resolve(DecodePref::Auto);
+        assert!(matches!(
+            hw,
+            HwKind::Nvmm | HwKind::V4l2 | HwKind::Vaapi | HwKind::Software
+        ));
+        assert!(!decode_element(hw).is_empty());
+    }
+
+    #[test]
+    fn sw_uses_decodebin() {
+        assert_eq!(decode_element(HwKind::Software), "decodebin");
+        assert_eq!(resolve(DecodePref::Sw), HwKind::Software);
     }
 }

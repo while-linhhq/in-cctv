@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
+use gstreamer as gst;
 use tokio::time::MissedTickBehavior;
 use tracing::level_filters::LevelFilter;
 
@@ -30,6 +31,7 @@ struct Cli {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     init_tracing();
+    init_gst()?;
 
     let cfg = Config::load(&cli.config)?;
     let hw = hostprofile::resolve(cfg.decode);
@@ -98,4 +100,14 @@ fn init_tracing() {
         .with_default_directive(LevelFilter::INFO.into())
         .from_env_lossy();
     tracing_subscriber::fmt().with_env_filter(filter).init();
+}
+
+/// Khởi tạo gstreamer đúng một lần cho toàn process; các runner thread sau chỉ
+/// dùng, không gọi lại. gstreamer-rs 0.23 gộp `init_check` vào `init()` — bản
+/// thân idempotent nên không cần nhánh `init_check` như bản cũ.
+fn init_gst() -> anyhow::Result<()> {
+    if gst::init().is_err() {
+        anyhow::bail!("gst::init thất bại — lib gstreamer chưa cài? (xem Global Constraints)");
+    }
+    Ok(())
 }
