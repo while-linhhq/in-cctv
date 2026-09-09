@@ -3,6 +3,8 @@
 //! Schema tệp config:
 //! ```yaml
 //! relay_rtsp_port: 8554          # port in-process RTSP server (nhánh remux cho MediaMTX pull)
+//! relay_rtsp_bind: 0.0.0.0       # địa chỉ bind in-process RTSP server (env RTSP_RELAY_BIND override)
+//! relay_socket_dir: /tmp/rtsp-relay  # thư mục chứa unix socket relay (env RTSP_SOCKET_DIR override)
 //! shm_dir: /dev/shm/rtsp          # nơi đặt ring buffer raw frame (CpuShmSink)
 //! decode: auto                    # auto | nvmm | vaapi | v4l2 | sw  (env RTSP_DECODE override)
 //! reconcile_interval_sec: 15
@@ -27,6 +29,8 @@ use crate::hostprofile::DecodePref;
 #[serde(default)]
 pub struct Config {
     pub relay_rtsp_port: u16,
+    pub relay_rtsp_bind: String,
+    pub relay_socket_dir: String,
     pub shm_dir: String,
     pub decode: DecodePref,
     pub reconcile_interval_sec: u64,
@@ -37,6 +41,8 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             relay_rtsp_port: 8554,
+            relay_rtsp_bind: "0.0.0.0".into(),
+            relay_socket_dir: "/tmp/rtsp-relay".into(),
             shm_dir: "/dev/shm/rtsp".to_string(),
             decode: DecodePref::Auto,
             reconcile_interval_sec: 15,
@@ -153,6 +159,12 @@ impl Config {
         if let Ok(v) = std::env::var("RTSP_SHM_DIR") {
             self.shm_dir = v;
         }
+        if let Ok(v) = std::env::var("RTSP_RELAY_BIND") {
+            self.relay_rtsp_bind = v;
+        }
+        if let Ok(v) = std::env::var("RTSP_SOCKET_DIR") {
+            self.relay_socket_dir = v;
+        }
     }
 
     /// Kiểm tra danh sách camera (id trùng, field bắt buộc).
@@ -223,5 +235,13 @@ cameras:
             ..Config::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn relay_defaults_present() {
+        let cfg = Config::default();
+        assert_eq!(cfg.relay_rtsp_bind, "0.0.0.0");
+        assert_eq!(cfg.relay_socket_dir, "/tmp/rtsp-relay");
+        assert_eq!(cfg.relay_rtsp_port, 8554);
     }
 }
