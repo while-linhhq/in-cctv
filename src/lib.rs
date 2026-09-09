@@ -6,3 +6,5 @@ pub mod frame;
 pub mod hostprofile;
 pub mod pipeline;
 pub mod registry;
+
+pub mod remux;
