@@ -1,9 +1,7 @@
 //! Binary capture-service.
 //!
-//! M1: skeleton — config + registry + vòng reconcile + graceful shutdown.
-//! Pipeline decode thực (M2+) chưa wire; khi reconcile đòi start camera sẽ log
-//! rõ là chưa implement thay vì làm ngơ.
-use std::path::PathBuf;
+//! Capture-service: config, relay RTSP và lifecycle pipeline decode-once.
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::Parser;
@@ -13,7 +11,9 @@ use tracing::level_filters::LevelFilter;
 
 use rtsp_service::config::Config;
 use rtsp_service::hostprofile;
-use rtsp_service::registry::CameraStore;
+use rtsp_service::pipeline::launch::relay_socket_path;
+use rtsp_service::pipeline::manager::CameraManager;
+use rtsp_service::remux::RemuxServer;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,44 +43,56 @@ async fn main() -> anyhow::Result<()> {
         "config đã nạp"
     );
 
-    let mut store = CameraStore::default();
-    store.seed(&cfg);
+    let remux_cameras: Vec<(String, PathBuf)> = cfg
+        .cameras
+        .iter()
+        .filter(|camera| camera.enabled && camera.remux_enabled)
+        .map(|camera| {
+            (
+                camera.id.clone(),
+                relay_socket_path(Path::new(&cfg.relay_socket_dir), &camera.id),
+            )
+        })
+        .collect();
+    let _remux_server = if remux_cameras.is_empty() {
+        tracing::info!("không có camera remux — bỏ qua RTSP relay server");
+        None
+    } else {
+        match RemuxServer::start(&cfg.relay_rtsp_bind, cfg.relay_rtsp_port, &remux_cameras) {
+            Ok(server) => Some(server),
+            Err(error) => {
+                // Raw decode vẫn hoạt động nếu relay không bind được.
+                tracing::warn!(%error, "RTSP relay server không start được — camera remux sẽ không xuất hiện");
+                None
+            }
+        }
+    };
 
-    // Vòng reconcile: desired (config) → start/stop pipeline. Pipeline chưa wire
-    // ở M1 nên start sẽ log chưa implement; default config rỗng → im lặng.
+    let mut manager = CameraManager::new(&cfg)?;
+    let (runner_tx, mut runner_rx) = tokio::sync::mpsc::channel(64);
     let mut interval =
         tokio::time::interval(Duration::from_secs(cfg.reconcile_interval_sec.max(1)));
     interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-
     let shutdown = shutdown_signal();
 
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
             _ = &mut shutdown => {
+                // ponytail: M2 runner là daemon thread; M4 thêm cancellation và drain Null.
                 tracing::info!("tín hiệu dừng — thoát");
                 break;
             }
-            _ = interval.tick() => {
-                reconcile(&mut store);
+            _ = interval.tick() => manager.reconcile(runner_tx.clone()),
+            exit = runner_rx.recv() => {
+                if let Some((id, reason)) = exit {
+                    tracing::info!(camera_id = %id, exit = ?reason, "runner thoát");
+                    manager.handle_runner_exit(&id, reason);
+                }
             }
         }
     }
     Ok(())
-}
-
-fn reconcile(store: &mut CameraStore) {
-    let plan = store.reconcile();
-    for id in &plan.to_stop {
-        tracing::info!(camera_id = %id, "dừng camera");
-        store.mark_stopped(id, false);
-    }
-    for cam in &plan.to_start {
-        // TODO(M2): dựng pipeline gst + gọi store.mark_starting → mark_running.
-        // Để lộ rõ skeleton chưa xong chứ không lặng lẽ không làm gì.
-        tracing::warn!(camera_id = %cam.id, rtsp_url = %cam.rtsp_url,
-            "camera cần start nhưng pipeline chưa wire (milestone M2)");
-    }
 }
 
 /// Chờ SIGINT/SIGTERM → graceful shutdown (drain camera, giải phóng sink).
