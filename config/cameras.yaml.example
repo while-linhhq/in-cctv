@@ -1,0 +1,25 @@
+# capture-service config mẫu — chép sang cameras.yaml, sửa theo máy thật.
+# decode: auto (env RTSP_DECODE=nvmm|vaapi|v4l2|sw override)
+# shm_dir thường /dev/shm (tmpfs). relay_rtsp_port = in-process RTSP server remux.
+relay_rtsp_port: 8554
+shm_dir: /dev/shm/rtsp
+decode: auto
+reconcile_interval_sec: 15
+cameras:
+  - id: cam-gate-01
+    name: "Cổng chính"
+    rtsp_url: "rtsp://user:pass@10.0.0.5:554/Streaming/Channels/101"
+    enabled: true
+    decode: auto
+    codec_hint: h264
+    raw_sink:
+      type: cpu_shm
+    remux_enabled: true
+  - id: cam-gate-02
+    name: "Cổng phụ"
+    rtsp_url: "rtsp://user:pass@10.0.0.6:554/Streaming/Channels/101"
+    enabled: false
+    raw_sink:
+      type: grpc
+      endpoint: "10.0.0.9:50051"
+      mode: nvenc_h264
