@@ -10,7 +10,7 @@ use crate::config::{CameraConfig, Config};
 use crate::frame::{CpuShmSink, RawFrameSink};
 use crate::registry::CameraStore;
 
-use super::runner::{self, RunnerExit};
+use super::runner::{self, RunnerExit, RunnerHandle};
 
 pub struct CameraManager {
     pub store: CameraStore,
@@ -20,6 +20,7 @@ pub struct CameraManager {
     /// runner còn sống; set lại lúc exit để reconcile kế phải chờ đủ backoff mới
     /// spawn runner mới (tránh hai producer chồng lên một shm/socket).
     last_action: HashMap<String, Instant>,
+    runners: HashMap<String, RunnerHandle>,
 }
 
 impl CameraManager {
@@ -33,6 +34,7 @@ impl CameraManager {
             shm_dir: PathBuf::from(&cfg.shm_dir),
             socket_dir: PathBuf::from(&cfg.relay_socket_dir),
             last_action: HashMap::new(),
+            runners: HashMap::new(),
         })
     }
 
@@ -42,8 +44,11 @@ impl CameraManager {
         for id in plan.to_stop {
             tracing::info!(camera_id = %id, "stop camera");
             self.store.mark_stopping(&id);
-            // ponytail: M2 runner chưa có stop handle; M4 thêm cancellation channel.
-            self.store.mark_stopped(&id, false);
+            if let Some(runner) = self.runners.get(&id) {
+                runner.request_stop();
+            }
+            // Giữ Stopping tới khi RunnerExit::StopRequested sau Null; không mở
+            // producer/socket mới khi runner cũ vẫn shutdown.
             self.last_action.remove(&id);
         }
         for camera in plan.to_start {
@@ -55,8 +60,13 @@ impl CameraManager {
     /// ERROR đều đi qua reconnect (camera lại enabled) — quay ngay không phải thêm
     /// lỗi vô hạn mỗi tick reconcile. Timestamp mới đảm bảo retry đầu chờ đủ delay.
     pub fn handle_runner_exit(&mut self, id: &str, exit: RunnerExit) {
+        self.runners.remove(id);
         self.last_action.insert(id.to_owned(), Instant::now());
         match exit {
+            RunnerExit::StopRequested => {
+                self.last_action.remove(id);
+                self.store.mark_stopped(id, false);
+            }
             RunnerExit::CameraStopped => {
                 tracing::info!(camera_id = %id, "runner kết thúc (EOS) — sẽ reconnect");
                 self.store.mark_stopped(id, true);
@@ -86,12 +96,16 @@ impl CameraManager {
                 return;
             }
         };
-        if let Err(error) = runner::spawn_runner(camera.clone(), &self.socket_dir, sink, notify) {
-            tracing::error!(camera_id = %camera.id, %error, "spawn runner thất bại");
-            self.store.mark_stopped(&camera.id, true);
-            return;
+        match runner::spawn_runner(camera.clone(), &self.socket_dir, sink, notify) {
+            Ok(runner) => {
+                self.runners.insert(camera.id.clone(), runner);
+                self.store.mark_running(&camera.id);
+            }
+            Err(error) => {
+                tracing::error!(camera_id = %camera.id, %error, "spawn runner thất bại");
+                self.store.mark_stopped(&camera.id, true);
+            }
         }
-        self.store.mark_running(&camera.id);
     }
 }
 
@@ -154,6 +168,44 @@ mod tests {
             }
             other => panic!("mong đợi Reconnect, có: {other:?}"),
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disabling_running_camera_keeps_state_stopping_until_runner_exit() {
+        let dir = std::env::temp_dir().join(format!("mgr-stop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut manager = CameraManager::new(&cfg_one(
+            &dir.join("shm").display().to_string(),
+            &dir.join("sock").display().to_string(),
+        ))
+        .unwrap();
+        manager.store.mark_running("cam-1");
+        manager.store.set_desired(CameraConfig {
+            id: "cam-1".into(),
+            rtsp_url: "rtsp://127.0.0.1:1/nope".into(),
+            enabled: false,
+            ..Default::default()
+        });
+        let (tx, _rx) = mpsc::channel(1);
+        manager.reconcile(tx);
+        assert_eq!(manager.store.state("cam-1"), CameraState::Stopping);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn requested_stop_does_not_increment_reconnect_count() {
+        let dir = std::env::temp_dir().join(format!("mgr-stop-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut manager = CameraManager::new(&cfg_one(
+            &dir.join("shm").display().to_string(),
+            &dir.join("sock").display().to_string(),
+        ))
+        .unwrap();
+        manager.store.mark_running("cam-1");
+        manager.handle_runner_exit("cam-1", RunnerExit::StopRequested);
+        assert_eq!(manager.store.state("cam-1"), CameraState::Stopped);
+        assert_eq!(manager.store.reconnect_count("cam-1"), 0);
         let _ = std::fs::remove_dir_all(dir);
     }
 
