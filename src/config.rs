@@ -24,6 +24,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use crate::hostprofile::DecodePref;
+use crate::pipeline::launch::sanitize_id;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -167,13 +168,21 @@ impl Config {
         }
     }
 
-    /// Kiểm tra danh sách camera (id trùng, field bắt buộc).
+    /// Kiểm tra camera id trùng và collision resource filename/socket sau sanitize.
     fn validate(&self) -> Result<(), anyhow::Error> {
-        let mut seen = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        let mut resource_ids = std::collections::HashMap::new();
         for cam in &self.cameras {
             cam.validate().map_err(anyhow::Error::msg)?;
-            if !seen.insert(cam.id.as_str()) {
+            if !ids.insert(cam.id.as_str()) {
                 anyhow::bail!("trùng camera id: {}", cam.id);
+            }
+            let resource_id = sanitize_id(&cam.id);
+            if let Some(previous) = resource_ids.insert(resource_id.clone(), &cam.id) {
+                anyhow::bail!(
+                    "camera id resource collision: {previous:?} và {:?} cùng thành {resource_id:?}",
+                    cam.id
+                );
             }
         }
         Ok(())
@@ -183,6 +192,31 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reject_camera_ids_that_collide_after_resource_sanitization() {
+        let cfg = Config {
+            cameras: vec![
+                CameraConfig {
+                    id: "cam a".into(),
+                    rtsp_url: "rtsp://host/a".into(),
+                    ..Default::default()
+                },
+                CameraConfig {
+                    id: "cam/a".into(),
+                    rtsp_url: "rtsp://host/b".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(
+            cfg.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("resource collision")
+        );
+    }
 
     #[test]
     fn parse_default_sink_is_cpu_shm() {

@@ -37,9 +37,24 @@ pub fn relay_socket_path(dir: &Path, id: &str) -> PathBuf {
 
 /// Nhánh A — decode → raw NV12 ra appsink.
 ///
+/// Decode software (decodebin) hay v4l2 M2M xuất system-memory → `videoconvert`;
+/// `nvv4l2decoder` xuất NVMM mà `videoconvert` không đọc nổi (cần `nvvideoconvert`).
+///
 /// Note: caps phải quote kép — `gst_parse_launch` không strip quote đơn quanh giá
 /// trị caps (thử nghiệm trên gst 1.24) → single quote giữ nguyên, set property
 /// fail. Double-quote là dạng canonical của gst-launch.
+fn decode_branch_for(kind: HwKind) -> String {
+    let decoder = decode_element(kind);
+    let converter = match kind {
+        HwKind::Nvmm => "nvvideoconvert",
+        _ => "videoconvert",
+    };
+    format!(
+        "t. ! queue ! {decoder} ! {converter} ! capsfilter caps=\"video/x-raw,format=NV12\" ! appsink name=appsink"
+    )
+}
+
+/// Nhánh A dùng element name cho sẵn (chọn converter theo hệ thống memory).
 pub fn decode_branch(decode_elem: &str) -> String {
     format!(
         "t. ! queue ! {decode_elem} ! videoconvert ! capsfilter caps=\"video/x-raw,format=NV12\" ! appsink name=appsink"
@@ -54,24 +69,38 @@ pub fn remux_branch(socket: &Path) -> String {
     )
 }
 
-/// Launch string decode-once đầy đủ của một camera.
-///
-/// Decode-once: tee ở tầng bitstream (sau depay+parse). Nhánh A decode → appsink
-/// raw frame; nhánh B remux nguyên codec — không decode/re-encode lại.
-pub fn pipeline_launch(cam: &CameraConfig, decode_elem: &str, socket: &Path) -> String {
+/// Khóa pad dynamic của rtspsrc về H264 video ngay từ nguồn. Thiếu filter này,
+/// pad (vd audio) tới trước sẽ nối nhầm vào rtph264depay và treo reconnect mãi.
+fn pad_h264_video() -> &'static str {
+    "s. ! application/x-rtp,media=video,encoding-name=H264 ! "
+}
+
+fn pipeline_launch_string(cam: &CameraConfig, branch_a: &str, socket: &Path) -> String {
     // Decode-once: tee ở tầng bitstream (sau depay+parse). Nhánh A decode,
     // nhánh B remux nguyên codec — không decode/re-encode lại.
     format!(
         concat!(
             "rtspsrc location=\"{loc}\" latency=200 name=s ",
-            "! rtph264depay ! h264parse ! tee name=t ",
+            "{pad}",
+            "rtph264depay ! h264parse ! tee name=t ",
             "{branch_a} ",
             "{branch_b}"
         ),
         loc = escape_launch_value(&cam.rtsp_url),
-        branch_a = decode_branch(decode_elem),
+        pad = pad_h264_video(),
+        branch_a = branch_a,
         branch_b = remux_branch(socket),
     )
+}
+
+/// Launch string decode-once cho một camera, element name chỉ định bằng tay.
+pub fn pipeline_launch(cam: &CameraConfig, decode_elem: &str, socket: &Path) -> String {
+    pipeline_launch_string(cam, &decode_branch(decode_elem), socket)
+}
+
+/// Launch string decode-once chọn converter theo hệ thống memory của decoder.
+fn pipeline_launch_for(cam: &CameraConfig, kind: HwKind, socket: &Path) -> String {
+    pipeline_launch_string(cam, &decode_branch_for(kind), socket)
 }
 
 /// Dựng pipeline decode-once từ config.
@@ -85,7 +114,7 @@ pub fn build(
 ) -> Result<gst::Pipeline, anyhow::Error> {
     gst::init().map_err(|e| anyhow::anyhow!("gst::init thất bại: {e}"))?;
     let elem = decode_element(hw);
-    let launch = pipeline_launch(cam, elem, socket);
+    let launch = pipeline_launch_for(cam, hw, socket);
     tracing::debug!(camera_id = %cam.id, decode_element = elem, "dựng pipeline decode-once");
     let pipe = gst::parse::launch(&launch)?;
     // 0.23.7: `parse::launch` trả `Element` (brief cũ ghi `Pipeline`) → downcast.
@@ -149,6 +178,26 @@ mod tests {
         // decode-once: nhánh B chỉ remux — không decode/encode lại
         assert!(!r.contains("decode"));
         assert!(!r.contains("enc"));
+    }
+
+    #[test]
+    fn nvmm_branch_uses_nvmm_converter() {
+        let branch = decode_branch_for(HwKind::Nvmm);
+        assert!(branch.contains("! nvv4l2decoder ! nvvideoconvert !"));
+        assert!(!branch.contains("! nvv4l2decoder ! videoconvert !"));
+    }
+
+    #[test]
+    fn launch_filters_dynamic_rtsp_pad_to_h264_video() {
+        let camera = CameraConfig {
+            id: "cam-a".into(),
+            rtsp_url: "rtsp://host/stream".into(),
+            ..Default::default()
+        };
+        let launch = pipeline_launch(&camera, "decodebin", Path::new("/tmp/cam-a.sock"));
+        assert!(
+            launch.contains("s. ! application/x-rtp,media=video,encoding-name=H264 ! rtph264depay")
+        );
     }
 
     #[test]

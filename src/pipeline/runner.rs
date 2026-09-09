@@ -38,7 +38,20 @@ pub fn spawn_runner(
     let socket_dir = socket_dir.to_path_buf();
     std::thread::Builder::new()
         .name(format!("cam-{}", cam.id))
-        .spawn(move || run_camera(&cam, &socket_dir, sink, notify))?;
+        .spawn(move || {
+            let camera_id = cam.id.clone();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_camera(&cam, &socket_dir, sink, notify.clone())
+            }));
+            if result.is_err() {
+                tracing::error!(camera_id = %camera_id, "runner panic");
+                send_exit(
+                    &notify,
+                    &camera_id,
+                    RunnerExit::Reconnect("runner panic".into()),
+                );
+            }
+        })?;
     Ok(())
 }
 
@@ -60,7 +73,7 @@ fn run_camera(
     }
 
     let context = glib::MainContext::new();
-    context.with_thread_default(|| {
+    if let Err(error) = context.with_thread_default(|| {
         let socket = launch::relay_socket_path(socket_dir, &cam.id);
         let hw = hostprofile::resolve(cam.decode);
         let pipe = match launch::build(cam, hw, &socket) {
@@ -73,6 +86,7 @@ fn run_camera(
         let app = match launch::app_sink(&pipe) {
             Ok(app) => app,
             Err(error) => {
+                let _ = pipe.set_state(gst::State::Null);
                 send_exit(&notify, &cam.id, RunnerExit::Reconnect(error.to_string()));
                 return;
             }
@@ -80,31 +94,48 @@ fn run_camera(
         let pump = Arc::new(std::sync::Mutex::new(FramePump::new(cam.id.clone(), sink)));
         frame_pump::install(pump, &app);
 
+        // Bus watch chỉ lưu outcome + quit. Publish exit CHỈ sau `Null`, vì manager
+        // có thể spawn lại ngay sau channel receive; publish sớm tạo hai producer
+        // cùng mmap/socket path.
+        let outcome = Arc::new(std::sync::Mutex::new(None));
         let main_loop = glib::MainLoop::new(Some(&context), false);
         let loop_on_bus = main_loop.clone();
-        let tx = notify.clone();
+        let outcome_on_bus = outcome.clone();
         let camera_id = cam.id.clone();
-        let bus = pipe.bus().expect("pipeline có bus");
+        let bus = match pipe.bus() {
+            Some(bus) => bus,
+            None => {
+                let _ = pipe.set_state(gst::State::Null);
+                send_exit(&notify, &cam.id, RunnerExit::Reconnect("pipeline thiếu bus".into()));
+                return;
+            }
+        };
         let _watch = match bus.add_watch(move |_bus, message| {
             use gst::message::MessageView;
-            match message.view() {
+            let exit = match message.view() {
                 MessageView::Error(error) => {
                     tracing::error!(camera_id = %camera_id, error = %error.error(), details = ?error.debug(), "pipeline error");
-                    send_exit(&tx, &camera_id, RunnerExit::Reconnect(error.error().to_string()));
-                    loop_on_bus.quit();
-                    glib::ControlFlow::Break
+                    Some(RunnerExit::Reconnect(error.error().to_string()))
                 }
                 MessageView::Eos(..) => {
                     tracing::info!(camera_id = %camera_id, "pipeline EOS");
-                    send_exit(&tx, &camera_id, RunnerExit::CameraStopped);
-                    loop_on_bus.quit();
-                    glib::ControlFlow::Break
+                    Some(RunnerExit::CameraStopped)
                 }
-                _ => glib::ControlFlow::Continue,
+                _ => None,
+            };
+            if let Some(exit) = exit {
+                if let Ok(mut outcome) = outcome_on_bus.lock() {
+                    *outcome = Some(exit);
+                }
+                loop_on_bus.quit();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
             }
         }) {
             Ok(watch) => watch,
             Err(error) => {
+                let _ = pipe.set_state(gst::State::Null);
                 send_exit(&notify, &cam.id, RunnerExit::Reconnect(error.to_string()));
                 return;
             }
@@ -112,13 +143,22 @@ fn run_camera(
 
         if let Err(error) = pipe.set_state(gst::State::Playing) {
             tracing::error!(camera_id = %cam.id, %error, "set Playing thất bại");
+            let _ = pipe.set_state(gst::State::Null);
             send_exit(&notify, &cam.id, RunnerExit::Reconnect(error.to_string()));
             return;
         }
         tracing::info!(camera_id = %cam.id, "runner started");
         main_loop.run();
         let _ = pipe.set_state(gst::State::Null);
-    }).unwrap_or_else(|error| send_exit(&notify, &cam.id, RunnerExit::Reconnect(error.to_string())));
+        let exit = outcome
+            .lock()
+            .ok()
+            .and_then(|mut outcome| outcome.take())
+            .unwrap_or_else(|| RunnerExit::Reconnect("main loop dừng không có bus outcome".into()));
+        send_exit(&notify, &cam.id, exit);
+    }) {
+        send_exit(&notify, &cam.id, RunnerExit::Reconnect(error.to_string()));
+    }
 }
 
 #[cfg(test)]
