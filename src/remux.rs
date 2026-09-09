@@ -9,11 +9,17 @@ use gst_rtsp_server::prelude::*;
 use gstreamer as gst;
 use gstreamer_rtsp_server as gst_rtsp_server;
 
+/// Escape chuỗi property trong launch syntax (quote/backslash không được thoát
+/// sẽ kết thúc `socket-path` và có thể chèn element khác vào pipeline).
+fn escape_launch_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\"', "\\\"")
+}
+
 /// Launch media factory đọc bitstream H264 từ shmsink branch B.
 pub fn factory_launch(socket: &Path) -> String {
+    let socket = escape_launch_value(&socket.to_string_lossy());
     format!(
-        "( shmsrc socket-path=\"{}\" is-live=true do-timestamp=true ! h264parse ! rtph264pay name=pay0 pt=96 config-interval=1 )",
-        socket.display()
+        "( shmsrc socket-path=\"{socket}\" is-live=true do-timestamp=true ! h264parse ! rtph264pay name=pay0 pt=96 config-interval=1 )"
     )
 }
 
@@ -121,6 +127,14 @@ mod tests {
     }
 
     #[test]
+    fn factory_launch_escapes_quotes_and_backslashes() {
+        gst::init().unwrap();
+        let launch = factory_launch(Path::new("/tmp/a\\b\" ! x264enc ! sink"));
+        assert!(launch.contains("socket-path=\"/tmp/a\\\\b\\\" ! x264enc ! sink\""));
+        assert!(gst::parse::launch(&launch).is_ok());
+    }
+
+    #[test]
     fn sanitize_id_and_socket_path() {
         assert_eq!(sanitize_id("cam-gate 01/α"), "cam-gate_01__");
         assert_eq!(
@@ -138,6 +152,9 @@ mod tests {
         let socket = directory.join("cam-a.sock");
         let server = RemuxServer::start("127.0.0.1", 0, &[("cam-a".into(), socket)]).unwrap();
         assert!(server.bound_port() > 0);
+        let mounts = server.server.mount_points().unwrap();
+        let (_, matched) = mounts.match_("/cam/cam-a");
+        assert_eq!(matched, "/cam/cam-a".len() as i32);
         std::thread::sleep(Duration::from_millis(100));
         assert!(!server.thread_is_finished());
         let _ = std::fs::remove_dir_all(&directory);
