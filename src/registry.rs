@@ -114,6 +114,12 @@ impl CameraStore {
             .unwrap_or(CameraState::Stopped)
     }
 
+    pub fn reconnect_count(&self, id: &str) -> u64 {
+        self.running
+            .get(id)
+            .map_or(0, |camera| camera.reconnect_count)
+    }
+
     pub fn status(&self) -> Vec<RunningCamera> {
         let mut v: Vec<RunningCamera> = self.running.values().cloned().collect();
         v.sort_by(|a, b| a.id.cmp(&b.id));
