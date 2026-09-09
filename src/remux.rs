@@ -19,7 +19,7 @@ fn escape_launch_value(value: &str) -> String {
 pub fn factory_launch(socket: &Path) -> String {
     let socket = escape_launch_value(&socket.to_string_lossy());
     format!(
-        "( shmsrc socket-path=\"{socket}\" is-live=true do-timestamp=true ! h264parse ! rtph264pay name=pay0 pt=96 config-interval=1 )"
+        "( shmsrc socket-path=\"{socket}\" is-live=true do-timestamp=true ! video/x-h264,stream-format=byte-stream,alignment=au ! h264parse ! rtph264pay name=pay0 pt=96 config-interval=1 )"
     )
 }
 
@@ -122,6 +122,7 @@ mod tests {
         let socket = Path::new("/tmp/rtsp-relay/cam-a.sock");
         let launch = factory_launch(socket);
         assert!(launch.contains("shmsrc socket-path=\"/tmp/rtsp-relay/cam-a.sock\""));
+        assert!(launch.contains("video/x-h264,stream-format=byte-stream,alignment=au"));
         assert!(launch.contains("rtph264pay name=pay0 pt=96 config-interval=1"));
         assert!(!launch.contains("decodebin") && !launch.contains("x264enc"));
     }

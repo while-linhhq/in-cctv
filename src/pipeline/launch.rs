@@ -12,6 +12,11 @@ use gstreamer_app as gst_app;
 use crate::config::CameraConfig;
 use crate::hostprofile::{HwKind, decode_element};
 
+/// Escape value trong quoted Gst launch property để config không chèn element.
+fn escape_launch_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\"', "\\\"")
+}
+
 /// Giữ `[A-Za-z0-9_-]`, khác thành `_` — dùng cho socket/đường dẫn (giống cpu_shm).
 pub fn sanitize_id(id: &str) -> String {
     id.chars()
@@ -44,8 +49,8 @@ pub fn decode_branch(decode_elem: &str) -> String {
 /// Nhánh B — remux nguyên codec (h264parse + shmsink), không decode/re-encode.
 pub fn remux_branch(socket: &Path) -> String {
     format!(
-        "t. ! queue ! h264parse ! shmsink socket-path=\"{}\" wait-for-connection=false sync=false",
-        socket.display()
+        "t. ! queue ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! shmsink socket-path=\"{}\" wait-for-connection=false sync=false",
+        escape_launch_value(&socket.to_string_lossy())
     )
 }
 
@@ -63,7 +68,7 @@ pub fn pipeline_launch(cam: &CameraConfig, decode_elem: &str, socket: &Path) -> 
             "{branch_a} ",
             "{branch_b}"
         ),
-        loc = cam.rtsp_url,
+        loc = escape_launch_value(&cam.rtsp_url),
         branch_a = decode_branch(decode_elem),
         branch_b = remux_branch(socket),
     )
@@ -81,7 +86,7 @@ pub fn build(
     gst::init().map_err(|e| anyhow::anyhow!("gst::init thất bại: {e}"))?;
     let elem = decode_element(hw);
     let launch = pipeline_launch(cam, elem, socket);
-    tracing::debug!(camera_id = %cam.id, %launch, "dựng pipeline decode-once");
+    tracing::debug!(camera_id = %cam.id, decode_element = elem, "dựng pipeline decode-once");
     let pipe = gst::parse::launch(&launch)?;
     // 0.23.7: `parse::launch` trả `Element` (brief cũ ghi `Pipeline`) → downcast.
     pipe.downcast::<gst::Pipeline>()
@@ -116,7 +121,7 @@ mod tests {
         let l = pipeline_launch(&cam, "decodebin", sock);
         assert!(l.contains("! tee name=t "));
         assert!(l.contains("t. ! queue ! decodebin ! videoconvert ! capsfilter caps=\"video/x-raw,format=NV12\" ! appsink name=appsink"));
-        assert!(l.contains("t. ! queue ! h264parse ! shmsink socket-path=\"/tmp/rtsp-relay/cam-a.sock\" wait-for-connection=false sync=false"));
+        assert!(l.contains("t. ! queue ! h264parse config-interval=-1 ! video/x-h264,stream-format=byte-stream,alignment=au ! shmsink socket-path=\"/tmp/rtsp-relay/cam-a.sock\" wait-for-connection=false sync=false"));
         // decode-once: không encoder/decoder thừa ở nhánh remux
         assert!(!l.contains("x264enc"));
         assert!(!l.contains("avdec_"));
@@ -124,9 +129,22 @@ mod tests {
     }
 
     #[test]
+    fn launch_escapes_config_values() {
+        let camera = CameraConfig {
+            id: "cam-a".into(),
+            rtsp_url: "rtsp://host/a\" ! fakesink".into(),
+            ..Default::default()
+        };
+        let launch = pipeline_launch(&camera, "decodebin", Path::new("/tmp/a\" ! fakesink"));
+        assert!(launch.contains("location=\"rtsp://host/a\\\" ! fakesink\""));
+        assert!(launch.contains("socket-path=\"/tmp/a\\\" ! fakesink\""));
+    }
+
+    #[test]
     fn remux_branch_is_passthrough_no_decoder() {
         let r = remux_branch(Path::new("/tmp/rtsp-relay/cam-a.sock"));
-        assert!(r.contains("h264parse"));
+        assert!(r.contains("h264parse config-interval=-1"));
+        assert!(r.contains("video/x-h264,stream-format=byte-stream,alignment=au"));
         assert!(r.contains("shmsink socket-path=\"/tmp/rtsp-relay/cam-a.sock\""));
         // decode-once: nhánh B chỉ remux — không decode/encode lại
         assert!(!r.contains("decode"));
