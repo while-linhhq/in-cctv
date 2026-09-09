@@ -53,8 +53,8 @@ pub enum SinkError {
 
 /// Sink phát raw decoded frame — impl per transport (CpuShm, gRPC, ...).
 ///
-/// Không yêu cầu `Send` đồng thời: một sink thuộc một pipeline/camera, gọi từ
-/// appsink probe (thread decode). Nhưng quản lý đa luồng → vẫn `Send`.
-pub trait RawFrameSink: Send {
+/// Callback appsink có thể chạy streaming thread khác runner → trait phải
+/// `Send + Sync`; mỗi camera vẫn chỉ gọi `send` tuần tự qua `FramePump` mutex.
+pub trait RawFrameSink: Send + Sync {
     fn send(&self, frame: &DecodedFrame) -> Result<(), SinkError>;
 }
