@@ -91,8 +91,11 @@ impl CameraStore {
     }
 
     pub fn unregister(&mut self, id: &str) -> Option<CameraConfig> {
-        self.running.remove(id);
-        self.desired.remove(id)
+        let camera = self.desired.remove(id);
+        if self.state(id) == CameraState::Stopped {
+            self.running.remove(id);
+        }
+        camera
     }
 
     pub fn desired(&self, id: &str) -> Option<&CameraConfig> {
@@ -131,7 +134,10 @@ impl CameraStore {
         let mut plan = ReconcilePlan::default();
         for (id, cam) in &self.desired {
             if !cam.enabled {
-                if self.running.contains_key(id) {
+                if matches!(
+                    self.running.get(id).map(|camera| camera.state),
+                    Some(CameraState::Starting | CameraState::Running)
+                ) {
                     plan.to_stop.push(id.clone());
                 }
                 continue;
@@ -143,8 +149,10 @@ impl CameraStore {
                 _ => plan.to_start.push(cam.clone()),
             }
         }
-        for id in self.running.keys() {
-            if !self.is_wanted(id) {
+        for (id, camera) in &self.running {
+            if !self.is_wanted(id)
+                && matches!(camera.state, CameraState::Starting | CameraState::Running)
+            {
                 plan.to_stop.push(id.clone());
             }
         }
@@ -187,6 +195,9 @@ impl CameraStore {
             if reconnect {
                 cam_state.reconnect_count += 1;
             }
+        }
+        if !self.desired.contains_key(id) {
+            self.running.remove(id);
         }
     }
 }
@@ -250,11 +261,26 @@ mod tests {
     }
 
     #[test]
-    fn unregister_removes_both() {
+    fn unregister_then_register_keeps_running_record_until_runner_stops() {
+        let mut store = CameraStore::default();
+        store.set_desired(cam("a", true));
+        store.mark_running("a");
+
+        assert!(store.unregister("a").is_some());
+        store.register(cam("a", true));
+
+        assert_eq!(store.state("a"), CameraState::Running);
+        assert!(store.reconcile().to_start.is_empty());
+    }
+
+    #[test]
+    fn unregister_keeps_live_runner_until_it_stops() {
         let mut store = CameraStore::default();
         store.set_desired(cam("a", true));
         store.mark_running("a");
         assert!(store.unregister("a").is_some());
-        assert!(store.reconcile().is_empty());
+        assert_eq!(store.reconcile().to_stop, vec!["a"]);
+        store.mark_stopped("a", false);
+        assert!(store.status().is_empty());
     }
 }

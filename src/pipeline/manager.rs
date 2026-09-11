@@ -68,12 +68,14 @@ impl CameraManager {
                 self.store.mark_stopped(id, false);
             }
             RunnerExit::CameraStopped => {
-                tracing::info!(camera_id = %id, "runner kết thúc (EOS) — sẽ reconnect");
-                self.store.mark_stopped(id, true);
+                let reconnect = self.store.is_wanted(id);
+                tracing::info!(camera_id = %id, reconnect, "runner kết thúc (EOS)");
+                self.store.mark_stopped(id, reconnect);
             }
             RunnerExit::Reconnect(reason) => {
-                tracing::warn!(camera_id = %id, %reason, "runner cần reconnect");
-                self.store.mark_stopped(id, true);
+                let reconnect = self.store.is_wanted(id);
+                tracing::warn!(camera_id = %id, %reason, reconnect, "runner kết thúc lỗi");
+                self.store.mark_stopped(id, reconnect);
             }
         }
     }
@@ -190,6 +192,32 @@ mod tests {
         let (tx, _rx) = mpsc::channel(1);
         manager.reconcile(tx);
         assert_eq!(manager.store.state("cam-1"), CameraState::Stopping);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn disabled_runner_exit_does_not_leave_camera_stopping() {
+        let dir = std::env::temp_dir().join(format!("mgr-disabled-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut manager = CameraManager::new(&cfg_one(
+            &dir.join("shm").display().to_string(),
+            &dir.join("sock").display().to_string(),
+        ))
+        .unwrap();
+        manager.store.mark_running("cam-1");
+        manager.store.set_desired(CameraConfig {
+            id: "cam-1".into(),
+            rtsp_url: "rtsp://127.0.0.1:1/nope".into(),
+            enabled: false,
+            ..Default::default()
+        });
+
+        manager.handle_runner_exit("cam-1", RunnerExit::Reconnect("source lost".into()));
+        let (tx, _rx) = mpsc::channel(1);
+        manager.reconcile(tx);
+
+        assert_eq!(manager.store.state("cam-1"), CameraState::Stopped);
+        assert!(manager.store.reconcile().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 
