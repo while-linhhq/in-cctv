@@ -1,5 +1,5 @@
-# capture-service config mẫu — chép sang cameras.yaml, sửa theo máy thật.
-# decode: auto (env RTSP_DECODE=nvmm|vaapi|v4l2|sw override)
+# Config mẫu — lưu bản camera thật ngoài repo, giới hạn quyền và không commit mật khẩu.
+# cameras.yaml mặc định đang được Git theo dõi. RTSP_DECODE override mọi camera.
 # shm_dir thường /dev/shm (tmpfs). relay_rtsp_port = in-process RTSP server remux.
 relay_rtsp_port: 8554
 shm_dir: /dev/shm/rtsp
@@ -19,7 +19,6 @@ cameras:
     name: "Cổng phụ"
     rtsp_url: "rtsp://user:pass@10.0.0.6:554/Streaming/Channels/101"
     enabled: false
+    # gRPC chỉ có trong schema, chưa được triển khai; runtime dùng cpu_shm.
     raw_sink:
-      type: grpc
-      endpoint: "10.0.0.9:50051"
-      mode: nvenc_h264
+      type: cpu_shm
