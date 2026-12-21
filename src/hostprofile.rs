@@ -1,6 +1,7 @@
 //! Host-profile: chọn decode element theo phần cứng (mirror gate_sm `device.py`).
 //!
-//! Ưu tiên resolve: env `RTSP_DECODE` > config file `decode:` > auto.
+//! Nhận `DecodePref` đã resolve bởi config/manager:
+//! `RTSP_DECODE` hợp lệ > `camera.decode` khác `auto` > root > `auto`.
 //! `Auto` dò Registry gstreamer thật (`probe_installed`) sau khi `gst::init()`.
 use gstreamer as gst;
 use serde::Deserialize;

@@ -6,16 +6,17 @@
 //! relay_rtsp_bind: 0.0.0.0       # địa chỉ bind in-process RTSP server (env RTSP_RELAY_BIND override)
 //! relay_socket_dir: /tmp/rtsp-relay  # thư mục chứa unix socket relay (env RTSP_SOCKET_DIR override)
 //! shm_dir: /dev/shm/rtsp          # nơi đặt ring buffer raw frame (CpuShmSink)
-//! decode: auto                    # auto | nvmm | vaapi | v4l2 | sw  (env RTSP_DECODE override)
+//! decode: auto                    # mặc định gốc; RTSP_DECODE hợp lệ ghi đè mọi camera
 //! reconcile_interval_sec: 15
 //! cameras:
 //!   - id: cam-gate-01
 //!     name: "Cổng chính"
 //!     rtsp_url: rtsp://user:pass@10.0.0.5:554/Streaming/Channels/101
 //!     enabled: true
-//!     decode: auto
-//!     codec_hint: h264            # h264 | h265 | auto — tuỳ chọn, giúp chọn decode element
-//!     raw_sink: cpu_shm           # cpu_shm | grpc
+//!     decode: auto                # pref riêng; auto kế thừa decode gốc
+//!     codec_hint: h264            # hiện chỉ parse; pipeline hỗ trợ H.264
+//!     raw_sink:
+//!       type: cpu_shm             # grpc chỉ có trong schema, chưa triển khai
 //!     remux_enabled: true
 //! ```
 use std::fs;
@@ -25,6 +26,33 @@ use serde::Deserialize;
 
 use crate::hostprofile::DecodePref;
 use crate::pipeline::launch::sanitize_id;
+
+/// Decode hiệu lực cho một camera. `RTSP_DECODE` hợp lệ (kể cả `auto`) thắng
+/// tất cả; nếu vắng, pref camera khác `auto` thắng root; còn lại kế thừa root
+/// (có thể vẫn là `auto`).
+pub(crate) fn effective_decode(
+    env_override: Option<DecodePref>,
+    root: DecodePref,
+    camera: DecodePref,
+) -> DecodePref {
+    match env_override {
+        Some(pref) => pref,
+        None if camera == DecodePref::Auto => root,
+        None => camera,
+    }
+}
+
+/// Parse giá trị `RTSP_DECODE`; trả `None` nếu không hợp lệ để caller bỏ qua.
+pub(crate) fn parse_decode_override(value: &str) -> Option<DecodePref> {
+    value.parse().ok()
+}
+
+/// Đọc override decode hiện tại từ process environment (không log).
+pub(crate) fn env_decode_override() -> Option<DecodePref> {
+    std::env::var("RTSP_DECODE")
+        .ok()
+        .and_then(|value| parse_decode_override(&value))
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -96,7 +124,7 @@ impl CameraConfig {
     }
 }
 
-/// Gợi ý codec để chọn decode element. Capsnegotiation vẫn tự quyết cuối cùng.
+/// Gợi ý codec trong schema; pipeline hiện chỉ hỗ trợ H.264 và chưa dùng trường này.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CodecHint {
@@ -110,10 +138,10 @@ pub enum CodecHint {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RawSinkConfig {
-    /// Shared memory ring buffer cùng node (AI-server mmap đọc).
+    /// Shared memory cùng node (AI-server mmap đọc frame mới nhất).
     #[default]
     CpuShm,
-    /// Stream cross-node tới AI-server.
+    /// Stream cross-node tới AI-server (schema chưa có implementation).
     Grpc { endpoint: String, mode: GrpcPayload },
 }
 
@@ -131,8 +159,8 @@ pub enum GrpcPayload {
 }
 
 impl Config {
-    /// Đọc + parse YAML. Không merge; nếu decode trong file = auto, hostprofile
-    /// tự quyết, env `RTSP_DECODE` override mọi thứ.
+    /// Đọc + parse YAML rồi resolve decode hiệu lực cho từng camera:
+    /// `RTSP_DECODE` hợp lệ > `camera.decode` khác `auto` > `Config.decode` > `auto`.
     pub fn load(path: &Path) -> anyhow::Result<Config> {
         let raw = fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("đọc config {} thất bại: {e}", path.display()))?;
@@ -143,15 +171,33 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Override từ biến môi trường. Ưu tiên cao hơn config file.
-    fn apply_env_overrides(&mut self) {
-        if let Ok(v) = std::env::var("RTSP_DECODE") {
-            if let Ok(pref) = v.parse() {
-                self.decode = pref;
-            } else {
-                tracing::warn!(value = %v, "RTSP_DECODE không hợp lệ — bỏ qua");
-            }
+    /// Áp precedence lên từng camera trước khi registry/runner nhận config.
+    /// `env_override` phải là giá trị đã parse hợp lệ; `None` nghĩa là env vắng
+    /// hoặc không hợp lệ.
+    fn apply_decode_precedence(&mut self, env_override: Option<DecodePref>) {
+        let root = self.decode;
+        for camera in &mut self.cameras {
+            camera.decode = effective_decode(env_override, root, camera.decode);
         }
+        if let Some(pref) = env_override {
+            self.decode = pref;
+        }
+    }
+
+    /// Override từ biến môi trường. `RTSP_DECODE` hợp lệ ghi đè root và mọi
+    /// camera; giá trị không hợp lệ bị bỏ qua để fallback camera/root.
+    fn apply_env_overrides(&mut self) {
+        let env_decode = match std::env::var("RTSP_DECODE") {
+            Ok(value) => match parse_decode_override(&value) {
+                Some(pref) => Some(pref),
+                None => {
+                    tracing::warn!(value = %value, "RTSP_DECODE không hợp lệ — bỏ qua");
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+        self.apply_decode_precedence(env_decode);
         if let Ok(v) = std::env::var("RTSP_RELAY_PORT")
             && let Ok(p) = v.parse()
         {
@@ -192,6 +238,53 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effective_decode_follows_env_camera_root_precedence() {
+        use DecodePref::*;
+
+        assert_eq!(effective_decode(Some(Nvmm), Auto, Sw), Nvmm);
+        assert_eq!(effective_decode(Some(Auto), Nvmm, Sw), Auto);
+        assert_eq!(effective_decode(None, Nvmm, Sw), Sw);
+        assert_eq!(effective_decode(None, Nvmm, Auto), Nvmm);
+        assert_eq!(effective_decode(None, Auto, Auto), Auto);
+    }
+
+    #[test]
+    fn apply_decode_precedence_resolves_loaded_cameras() {
+        let mut cfg = Config {
+            decode: DecodePref::Sw,
+            cameras: vec![
+                CameraConfig {
+                    decode: DecodePref::Auto,
+                    ..Default::default()
+                },
+                CameraConfig {
+                    decode: DecodePref::Nvmm,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        cfg.apply_decode_precedence(None);
+        assert_eq!(cfg.cameras[0].decode, DecodePref::Sw);
+        assert_eq!(cfg.cameras[1].decode, DecodePref::Nvmm);
+
+        cfg.apply_decode_precedence(Some(DecodePref::Vaapi));
+        assert_eq!(cfg.decode, DecodePref::Vaapi);
+        assert!(
+            cfg.cameras
+                .iter()
+                .all(|camera| camera.decode == DecodePref::Vaapi)
+        );
+    }
+
+    #[test]
+    fn invalid_decode_env_value_is_ignored() {
+        assert_eq!(parse_decode_override("bogus"), None);
+        assert_eq!(parse_decode_override("SW"), Some(DecodePref::Sw));
+    }
 
     #[test]
     fn reject_camera_ids_that_collide_after_resource_sanitization() {

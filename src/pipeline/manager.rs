@@ -6,8 +6,9 @@ use std::time::Instant;
 
 use tokio::sync::mpsc;
 
-use crate::config::{CameraConfig, Config};
+use crate::config::{self, CameraConfig, Config};
 use crate::frame::{CpuShmSink, RawFrameSink};
+use crate::hostprofile::DecodePref;
 use crate::registry::CameraStore;
 
 use super::runner::{self, RunnerExit, RunnerHandle};
@@ -16,6 +17,10 @@ pub struct CameraManager {
     pub store: CameraStore,
     shm_dir: PathBuf,
     socket_dir: PathBuf,
+    /// `RTSP_DECODE` đã capture lúc tạo manager; dùng lại cho camera động.
+    decode_override: Option<DecodePref>,
+    /// Decode gốc fallback cho camera động có decode `auto`.
+    decode_root: DecodePref,
     /// Runner gần nhất spawn hoặc exit/camera — anchor backoff. Giữ nguyên khi
     /// runner còn sống; set lại lúc exit để reconcile kế phải chờ đủ backoff mới
     /// spawn runner mới (tránh hai producer chồng lên một shm/socket).
@@ -25,17 +30,39 @@ pub struct CameraManager {
 
 impl CameraManager {
     pub fn new(cfg: &Config) -> anyhow::Result<Self> {
+        Self::new_with_decode_override(cfg, config::env_decode_override())
+    }
+
+    fn new_with_decode_override(
+        cfg: &Config,
+        decode_override: Option<DecodePref>,
+    ) -> anyhow::Result<Self> {
+        let mut resolved = cfg.clone();
+        for camera in &mut resolved.cameras {
+            camera.decode = config::effective_decode(decode_override, cfg.decode, camera.decode);
+        }
         let mut store = CameraStore::default();
-        store.seed(cfg);
+        store.seed(&resolved);
         std::fs::create_dir_all(&cfg.shm_dir)?;
         std::fs::create_dir_all(&cfg.relay_socket_dir)?;
         Ok(Self {
             store,
             shm_dir: PathBuf::from(&cfg.shm_dir),
             socket_dir: PathBuf::from(&cfg.relay_socket_dir),
+            decode_override,
+            decode_root: cfg.decode,
             last_action: HashMap::new(),
             runners: HashMap::new(),
         })
+    }
+
+    /// Config camera hiệu lực được giao cho runner; decode đã resolve cả env,
+    /// root và preference riêng của camera.
+    fn runner_camera(&self, camera: &CameraConfig) -> CameraConfig {
+        let mut runner_camera = camera.clone();
+        runner_camera.decode =
+            config::effective_decode(self.decode_override, self.decode_root, camera.decode);
+        runner_camera
     }
 
     /// Diff desired state và chạy/dừng runner. Gọi từ vòng reconcile main.
@@ -98,7 +125,8 @@ impl CameraManager {
                 return;
             }
         };
-        match runner::spawn_runner(camera.clone(), &self.socket_dir, sink, notify) {
+        let runner_camera = self.runner_camera(camera);
+        match runner::spawn_runner(runner_camera, &self.socket_dir, sink, notify) {
             Ok(runner) => {
                 self.runners.insert(camera.id.clone(), runner);
                 self.store.mark_running(&camera.id);
@@ -131,6 +159,103 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn manager_new_resolves_configured_camera_decode_precedence() {
+        let dir = std::env::temp_dir().join(format!("mgr-decode-static-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = cfg_one(
+            &dir.join("shm").display().to_string(),
+            &dir.join("sock").display().to_string(),
+        );
+        cfg.decode = DecodePref::Nvmm;
+        cfg.cameras = vec![
+            CameraConfig {
+                id: "cam-auto".into(),
+                rtsp_url: "rtsp://127.0.0.1:1/auto".into(),
+                enabled: true,
+                decode: DecodePref::Auto,
+                ..Default::default()
+            },
+            CameraConfig {
+                id: "cam-explicit".into(),
+                rtsp_url: "rtsp://127.0.0.1:1/explicit".into(),
+                enabled: true,
+                decode: DecodePref::Vaapi,
+                ..Default::default()
+            },
+        ];
+
+        let manager = CameraManager::new_with_decode_override(&cfg, None).unwrap();
+        assert_eq!(
+            manager.store.desired("cam-auto").unwrap().decode,
+            DecodePref::Nvmm
+        );
+        assert_eq!(
+            manager.store.desired("cam-explicit").unwrap().decode,
+            DecodePref::Vaapi
+        );
+
+        let env_manager =
+            CameraManager::new_with_decode_override(&cfg, Some(DecodePref::Sw)).unwrap();
+        assert_eq!(
+            env_manager.store.desired("cam-auto").unwrap().decode,
+            DecodePref::Sw
+        );
+        assert_eq!(
+            env_manager.store.desired("cam-explicit").unwrap().decode,
+            DecodePref::Sw
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dynamic_camera_decode_precedence_is_resolved_before_start() {
+        let dir = std::env::temp_dir().join(format!("mgr-decode-dynamic-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = cfg_one(
+            &dir.join("shm").display().to_string(),
+            &dir.join("sock").display().to_string(),
+        );
+        cfg.decode = DecodePref::Nvmm;
+        cfg.cameras.clear();
+
+        let manager = CameraManager::new_with_decode_override(&cfg, None).unwrap();
+        let dynamic_auto = CameraConfig {
+            id: "dynamic-auto".into(),
+            rtsp_url: "rtsp://127.0.0.1:1/auto".into(),
+            enabled: true,
+            decode: DecodePref::Auto,
+            ..Default::default()
+        };
+        let dynamic_explicit = CameraConfig {
+            id: "dynamic-explicit".into(),
+            rtsp_url: "rtsp://127.0.0.1:1/explicit".into(),
+            enabled: true,
+            decode: DecodePref::Vaapi,
+            ..Default::default()
+        };
+        assert_eq!(
+            manager.runner_camera(&dynamic_auto).decode,
+            DecodePref::Nvmm
+        );
+        assert_eq!(
+            manager.runner_camera(&dynamic_explicit).decode,
+            DecodePref::Vaapi
+        );
+
+        let env_manager =
+            CameraManager::new_with_decode_override(&cfg, Some(DecodePref::Sw)).unwrap();
+        assert_eq!(
+            env_manager.runner_camera(&dynamic_auto).decode,
+            DecodePref::Sw
+        );
+        assert_eq!(
+            env_manager.runner_camera(&dynamic_explicit).decode,
+            DecodePref::Sw
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
